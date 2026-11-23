@@ -156,7 +156,7 @@ dbt_seed ──► dbt_run ──► dbt_test ──► check_row_count ──�
 | 8 | Snowflake | `sql/07_load_sales_fact.sql` |
 | 9 | Snowflake | `sql/08_validation_counts.sql` |
 
-Steps 3–8 are safe to re-run: the date and time loads truncate first, and the dimension and fact loads are `MERGE`s that de-duplicate their source.
+Steps 3, 4 and 6–8 are safe to re-run: the date and time loads truncate first, and the dimension and fact loads are `MERGE`s that de-duplicate their source. Step 5 is not, unless you add the pre-copy script in the tip below.
 
 > **Tip:** add a pre-copy script such as `TRUNCATE TABLE STAGE.<table>` to the Snowflake sink of `Parquest_2_snowstage_pl`. Without it, every pipeline run appends another copy of the data to `STAGE`.
 
@@ -166,13 +166,21 @@ Steps 3–8 are safe to re-run: the date and time loads truncate first, and the 
 - Parameter `table_names_array = ["Customer", "Artist", "Album", "Invoice"]`
 - `ForEach` over the array → Copy activity `sql_2_parquet`
 
-**`Parquest_2_snowstage_pl`**: Parquet → Snowflake `STAGE`
+**`Parquest_2_snowstage_pl`**: Parquet → Snowflake `STAGE` *(the spelling matches the pipeline name in ADF)*
 - `ForEach` → Copy activity `Parquet_2_Snow_Stage`
 
 **`DF_Load_Customer_DIM`**: `STAGE.CUSTOMER` → `DW.CUSTOMER_DIM`
 - Sources: `STAGE.CUSTOMER` and the existing `DW.CUSTOMER_DIM`, joined with a left outer join
 - Derived column: `CUSTOMER_HASH = sha2(256, concat(<tracked columns>))`
 - Alter row + sink: upsert into `DW.CUSTOMER_DIM` on `CUSTOMER_ID`
+
+**How change detection works (CDC + SCD Type 1).** Each customer row gets a `CUSTOMER_HASH`, a SHA-256 of its tracked columns (name, company, city, state, country, postcode, support rep). The merge matches on the business key `CUSTOMER_ID`, then compares hashes:
+
+- New `CUSTOMER_ID` → insert a row with a new surrogate `CUSTOMER_KEY`.
+- Same ID, different hash → overwrite the row in place (SCD Type 1, no history kept) and stamp `DATE_TO_WAREHOUSE`.
+- Same ID, same hash → leave the row alone, so unchanged customers cost no writes.
+
+The SQL version is [`sql/06_merge_customer_dim.sql`](sql/06_merge_customer_dim.sql) (`WHEN MATCHED AND NVL(d.CUSTOMER_HASH, '') <> s.CUSTOMER_HASH THEN UPDATE`).
 
 **Datasets**: `sqlserverdb_chinook` (Azure SQL), `Parquet_ds` (Blob), `SnowChinook_Ds` (Snowflake), all parameterised by schema/table or container/folder/file.
 
